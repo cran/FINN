@@ -1,0 +1,417 @@
+#' Define a demographic process for FINN
+#'
+#' @description
+#' Configures one demographic process (growth, mortality, regeneration or
+#' competition) for use as `mortality_process`, `growth_process`,
+#' `regeneration_process`, or `competition_process` in [FINN::finn()], either as a
+#' fully mechanistic process with an explicit, interpretable functional form, or
+#' -- if `hidden` is supplied -- as the first ("Level 1") level of hybridization
+#' described by Pichler & Käber (2026): only the process' environmental-response
+#' function is replaced by a small feed-forward neural network, while the rest of
+#' the process equation remains mechanistic. To replace the entire process
+#' equation with a neural network ("Level 2"), use [FINN::createHybrid()] instead.
+#'
+#' @details
+#' Each demographic process in FINN is the product of (i) a process equation
+#' `func` that operates on the cohort state (dbh, number of trees, available
+#' light, species) and species-specific process parameters, and (ii) a
+#' species- and process-specific environmental-response function that maps
+#' site-level environmental predictors to a scalar effect on the process (see
+#' [FINN::finn()] for the underlying equations). `createProcess()` configures
+#' both parts:
+#'
+#' * `func` implements the mechanistic process equation itself. The package's
+#'   default process functions ([FINN::growth], [FINN::mortality],
+#'   [FINN::regeneration], [FINN::competition]) reproduce the equations described
+#'   by Pichler & Käber (2026); a custom function with the same arguments can be
+#'   passed instead to use a different functional form while keeping the process
+#'   embedded in, and jointly calibrated with, the rest of the model.
+#' * The environmental-response function is, by default (`hidden = NULL`), a
+#'   linear/logistic niche function with one coefficient per environmental
+#'   covariate (named in `formula`) and per species, comparable to a classic
+#'   species distribution model. Setting `hidden` to a vector of hidden-layer
+#'   sizes (e.g. `c(25L)`) instead replaces this function with a feed-forward
+#'   neural network, while `func` and the species-specific process parameters
+#'   remain mechanistic -- the "Level 1" hybridization described in the paper.
+#'
+#' `formula` selects which columns of the `env` data (passed to [FINN::fit()] or
+#' [FINN::predict.finn_class()]) enter the environmental-response function;
+#' `initSpecies`/`initEnv` allow supplying custom starting values for the process
+#' parameters/environmental-response model instead of the package's random
+#' initialization; `optimizeSpecies`/`optimizeEnv` control whether these
+#' parameters are estimated during [FINN::fit()] or held fixed at their initial
+#' values; and `upper`/`lower` set box constraints (on the natural
+#' process-parameter scale) within which the species-specific process parameters
+#' are constrained during optimization.
+#'
+#' @param formula (`formula`)\cr Environmental predictors for this process'
+#'   environmental-response function, evaluated against the `env` data. Default
+#'   `NULL` uses `~.` (all available environmental covariates).
+#' @param func (`function`)\cr Mechanistic process equation, e.g. [FINN::growth],
+#'   [FINN::mortality], [FINN::regeneration], or [FINN::competition], or a custom
+#'   function with the same arguments. Required.
+#' @param initSpecies (`matrix`)\cr Optional custom initial values for the
+#'   species-specific process parameters. Default `NULL` draws random initial
+#'   values.
+#' @param initEnv (`list`)\cr Optional custom initial values for the parameters of
+#'   the environmental-response network/regression. Default `NULL` draws random
+#'   initial values.
+#' @param hidden (`integer()`)\cr Hidden-layer sizes of the feed-forward neural
+#'   network that replaces the environmental-response function (Level 1 hybrid).
+#'   Default `NULL` keeps the environmental response mechanistic (linear/logistic).
+#' @param optimizeSpecies (`logical(1)`)\cr Should the species-specific process
+#'   parameters be estimated during [FINN::fit()]? Default `FALSE`.
+#' @param optimizeEnv (`logical(1)`)\cr Should the parameters of the
+#'   environmental-response function be estimated during [FINN::fit()]? Default
+#'   `TRUE`.
+#' @param inputNN (`integer(1)`)\cr Input dimension of the environmental-response
+#'   network. Default `NULL` infers it from `formula`/`env`.
+#' @param outputNN (`integer(1)`)\cr Output dimension of the environmental-response
+#'   network. Default `NULL` uses the number of species.
+#' @param dispersion_parameter (`numeric(1)`)\cr Initial dispersion parameter of
+#'   the negative binomial distribution used to sample recruits. Only used when
+#'   this process is the regeneration process.
+#' @param NN (`nn_module`)\cr Optional custom `torch` module overriding the default
+#'   environmental-response network architecture.
+#' @param upper (`numeric()`)\cr Upper boundaries (natural scale) for the
+#'   species-specific process parameters.
+#' @param lower (`numeric()`)\cr Lower boundaries (natural scale) for the
+#'   species-specific process parameters.
+#' @param dropout (`numeric(1)`)\cr Dropout rate of the environmental-response
+#'   network. Ignored unless `hidden` is set.
+#' @param sample_regeneration (`logical(1)`)\cr Should recruits actually be sampled
+#'   from the negative binomial regeneration distribution (`TRUE`), or only its
+#'   expectation used (`FALSE`)? Only used when this process is the regeneration
+#'   process.
+#' @param n_quantiles (`integer(1)`)\cr Number of height classes used to discretize
+#'   cohorts when computing shading/light availability. Only used when this
+#'   process is the competition process and `continuous = FALSE`.
+#' @param continuous (`logical(1)`)\cr Compute shading continuously for every pair
+#'   of cohorts (`TRUE`) instead of binning cohorts into `n_quantiles` height
+#'   classes (`FALSE`, default). Only used when this process is the competition
+#'   process.
+#'
+#' @return A list of class `"process"` containing the process definition and
+#'   associated parameters, to be passed as `mortality_process`, `growth_process`,
+#'   `regeneration_process`, or `competition_process` to [FINN::finn()].
+#'
+#' @references
+#' Pichler, M., & Käber, Y. (2026). Inferring processes within dynamic forest
+#' models using hybrid modelling. \emph{Methods in Ecology and Evolution}.
+#' \doi{10.1111/2041-210x.70347}
+#'
+#' @seealso [FINN::createHybrid()], [FINN::finn()]
+#'
+#' @examples
+#' growth_process <- createProcess(formula = ~temperature + precipitation, func = growth)
+#'
+#' @export
+createProcess = function(formula = NULL, func, initSpecies = NULL, initEnv = NULL, hidden = NULL, optimizeSpecies = FALSE, optimizeEnv = TRUE, inputNN = NULL, outputNN = NULL, dispersion_parameter = 1.0, NN = NULL, upper = NULL, lower = NULL, dropout = 0.0, sample_regeneration = TRUE, n_quantiles = 10L, continuous = FALSE) {
+  out = list()
+  if(!is.null(formula)){
+    mf = match.call()
+    m = match("formula", names(mf))
+    if(inherits(mf[m]$formula, "name")) mf[m]$formula = eval(mf[m]$formula, envir = parent.env(environment()))
+    formula = stats::as.formula(mf[m]$formula)
+    #X = stats::model.matrix(formula, data)
+  } else {
+    formula = stats::as.formula("~.")
+    #X = stats::model.matrix(formula, data)
+  }
+
+  out$formula = formula
+  out$func = func
+  out$custom = TRUE
+  if(isNamespace(environment(func))) out$custom = getNamespaceName(environment(func)) != "FINN"
+  out$initSpecies = initSpecies
+  out$optimizeSpecies = optimizeSpecies
+  out$optimizeEnv = optimizeEnv
+  out$inputNN = inputNN
+  out$outputNN = outputNN
+  out$dispersion_parameter = dispersion_parameter
+  out$sample_regeneration = sample_regeneration
+  out$NN = NN
+  out$upper = NULL
+  out$lower = NULL
+  out$dropout = dropout
+  out$n_quantiles = n_quantiles
+  out$continuous = continuous
+  if(!is.null(initEnv)) {
+    if(!is.list(initEnv)) initEnv = list(initEnv) # must be a list!
+  }
+  out$initEnv = initEnv
+  out$hidden = hidden
+
+  if(out$custom) cli::cli_text("Custom function detected...")
+  if(!is.null(out$hidden)) cli::cli_text("Neural Network detected...")
+  class(out) = "process"
+  return(out)
+}
+
+
+#' Define a hybrid (deep-neural-network) demographic process for FINN
+#'
+#' @description
+#' Configures a process (growth, mortality, or regeneration) in which the entire
+#' process equation -- not just its environmental-response function -- is
+#' replaced by a deep neural network (DNN), for use as `growth_process`,
+#' `mortality_process`, or `regeneration_process` in [FINN::finn()]. This is the
+#' second ("Level 2") level of hybridization described by Pichler & Käber (2026);
+#' to replace only the environmental-response function while keeping the rest of
+#' the process mechanistic ("Level 1"), use [FINN::createProcess()] instead.
+#' `competition_process` must always be created with [FINN::createProcess()], as
+#' the competition (light availability) process does not support full
+#' replacement by a DNN.
+#'
+#' @details
+#' The network receives the same cohort- and site-level information that the
+#' corresponding mechanistic process equation would use -- diameter at breast
+#' height, number of trees, available light, species identity and the site's
+#' environmental predictors (plus the growth rate, for the mortality process) --
+#' and predicts the process output directly. Species identity is passed through a
+#' learned embedding layer rather than treated as a categorical covariate with
+#' per-species coefficients, so the network can learn low-dimensional "contrasts"
+#' between species or plant functional types (PFTs). An inverse-link function
+#' appropriate to each process is applied to the network's output: a sigmoid for
+#' mortality (a per-tree death probability, as for [FINN::mortality]), and an
+#' exponential for growth and regeneration (always-positive rates; for
+#' regeneration this is the mean of the negative binomial distribution from which
+#' recruits are drawn, as for [FINN::regeneration]).
+#'
+#' Two network architectures are available, selected with `transformer`. The
+#' default (`transformer = TRUE`) is a small transformer encoder (`encoder_layers`
+#' layers, embedding dimension `emb_dim`, feed-forward dimension
+#' `dim_feedforward`) that embeds each cohort, its species and the site's
+#' environment and attends across the cohorts of a patch. Setting
+#' `transformer = FALSE` instead uses a feed-forward network with hidden layers
+#' `hidden` (default two layers of 50 units each) and `dropout`, matching the
+#' architecture used by Pichler & Käber (2026) for the Barro Colorado Island case
+#' study (where dropout was set to 10%).
+#'
+#' As with [FINN::createProcess()], hybrid processes are calibrated jointly,
+#' end-to-end, with the remaining mechanistic or hybrid processes via
+#' [FINN::fit()], rather than pre-trained in isolation and plugged in afterwards.
+#' `optimize` controls whether the network's weights are estimated during fitting
+#' or kept fixed at their (random) initial values, and `dispersion_parameter`/
+#' `sample_regeneration` have the same meaning as in [FINN::createProcess()] and
+#' are only used when this object is the regeneration process.
+#'
+#' @param formula (`formula`)\cr Environmental predictors passed to the network,
+#'   evaluated against the `env` data. Default `NULL` uses `~.` (all available
+#'   environmental covariates).
+#' @param optimize (`logical(1)`)\cr Should the network's weights be estimated
+#'   during [FINN::fit()]? Default `TRUE`.
+#' @param dispersion_parameter (`numeric(1)`)\cr Initial dispersion parameter of
+#'   the negative binomial distribution used to sample recruits. Only used when
+#'   this object is the regeneration process.
+#' @param NN (`nn_module`)\cr Optional custom `torch` module overriding the
+#'   default network architecture entirely.
+#' @param dropout (`numeric(1)`)\cr Dropout rate of the network.
+#' @param encoder_layers (`integer(1)`)\cr Number of transformer encoder layers.
+#'   Only used when `transformer = TRUE`.
+#' @param hidden (`integer()`)\cr Hidden-layer sizes of the feed-forward network.
+#'   Only used when `transformer = FALSE`.
+#' @param sample_regeneration (`logical(1)`)\cr Should recruits actually be sampled
+#'   from the negative binomial regeneration distribution (`TRUE`), or only its
+#'   expectation used (`FALSE`)? Only used when this object is the regeneration
+#'   process.
+#' @param transformer (`logical(1)`)\cr Use a transformer encoder architecture
+#'   (`TRUE`, default) or a feed-forward network (`FALSE`).
+#' @param emb_dim (`integer(1)`)\cr Embedding dimension for the species/cohort/
+#'   environment features.
+#' @param dim_feedforward (`integer(1)`)\cr Dimension of the feed-forward
+#'   sublayer within each transformer encoder layer. Only used when
+#'   `transformer = TRUE`.
+#'
+#' @return A list of class `"hybrid"` containing the process definition and
+#'   associated parameters, to be passed as `growth_process`, `mortality_process`,
+#'   or `regeneration_process` to [FINN::finn()].
+#'
+#' @references
+#' Pichler, M., & Käber, Y. (2026). Inferring processes within dynamic forest
+#' models using hybrid modelling. \emph{Methods in Ecology and Evolution}.
+#' \doi{10.1111/2041-210x.70347}
+#'
+#' @seealso [FINN::createProcess()], [FINN::finn()]
+#'
+#' @examples
+#' growth_process <- createHybrid(formula = ~temperature + precipitation)
+#'
+#' @export
+createHybrid = function(formula = NULL, optimize = TRUE, dispersion_parameter = 1.0, NN = NULL, dropout = 0.3, encoder_layers = 1L, hidden = c(50L, 50L), sample_regeneration = TRUE, transformer = TRUE, emb_dim = 20L, dim_feedforward = 256L) {
+  out = list()
+  if(!is.null(formula)){
+    mf = match.call()
+    m = match("formula", names(mf))
+    if(inherits(mf[m]$formula, "name")) mf[m]$formula = eval(mf[m]$formula, envir = parent.env(environment()))
+    formula = stats::as.formula(mf[m]$formula)
+    #X = stats::model.matrix(formula, data)
+  } else {
+    formula = stats::as.formula("~.")
+    #X = stats::model.matrix(formula, data)
+  }
+
+  out$formula = formula
+  out$custom = TRUE
+  out$optimizeSpecies = FALSE
+  out$optimizeEnv = optimize
+  out$dispersion_parameter = dispersion_parameter
+  out$sample_regeneration = sample_regeneration
+  out$NN = NN
+  out$dropout = dropout
+  out$encoder_layers = encoder_layers
+  out$hidden = hidden
+  out$transformer = transformer
+  out$emb_dim = emb_dim
+  out$dim_feedforward = dim_feedforward
+  class(out) = "hybrid"
+  return(out)
+}
+
+#' Extract Environmental Data for a Process
+#'
+#' This function extracts and transforms environmental data according to a specified process object. The environmental data is formatted into an array suitable for input into the simulation model.
+#'
+#' @param formula formula object `createProcess`.
+#' @param env A data frame containing environmental data, which must include columns "siteID" and "year".
+#'
+#' @return An array of environmental data formatted according to the process object.
+#'
+#' @noRd
+extract_env = function(formula, env) {
+  process_env = stats::model.matrix(formula, env[,-c("siteID", "year")])
+  env_names = colnames(process_env)
+  env_array = climateDF2array(climate_dt =  cbind(env[,c("siteID", "year")],process_env), env_vars = env_names)
+  return(env_array)
+}
+
+#' Learn z-standardization for environmental predictors
+#'
+#' Computes the centering and scaling constants (mean and standard deviation) of
+#' every numeric environmental predictor in \code{env} (all columns except the
+#' keys \code{siteID} and \code{year}), so they can be re-applied unchanged to new
+#' data at prediction time. A predictor with (near-)zero standard deviation is
+#' given \code{scale = 1} (centred only) to avoid division by zero, mirroring
+#' \code{recipes::step_normalize}.
+#'
+#' @param env A \code{data.frame}/\code{data.table} with \code{siteID}, \code{year}
+#'   and the environmental predictor columns.
+#' @return A \code{data.frame} with columns \code{variable}, \code{center},
+#'   \code{scale}; or \code{NULL} if there are no numeric predictors. This is the
+#'   object stored on a fitted model as \code{model$env_scaling} when it is fit
+#'   with \code{env_autoscale = TRUE}.
+#' @seealso \code{\link{apply_env_scaling}}
+#' @export
+compute_env_scaling = function(env) {
+  cols = setdiff(colnames(env), c("siteID", "year"))
+  cols = cols[vapply(cols, function(cc) is.numeric(env[[cc]]), logical(1))]
+  if (!length(cols)) return(NULL)
+  center = vapply(cols, function(cc) mean(env[[cc]], na.rm = TRUE), numeric(1))
+  scale  = vapply(cols, function(cc) stats::sd(env[[cc]], na.rm = TRUE), numeric(1))
+  scale[!is.finite(scale) | scale < .Machine$double.eps] = 1   # constant predictor -> centre only
+  data.frame(variable = cols, center = as.numeric(center), scale = as.numeric(scale),
+             stringsAsFactors = FALSE)
+}
+
+#' Apply stored z-standardization to environmental predictors
+#'
+#' Re-applies the constants learned by \code{compute_env_scaling()} to \code{env}.
+#' The transformation uses the \emph{stored} mean/sd only and never recomputes them
+#' from \code{env}, so calibration and prediction use an identical transformation
+#' (the usual pitfall of \code{scale()} inside a model formula is avoided).
+#'
+#' @param env A \code{data.frame}/\code{data.table} of raw environmental data.
+#' @param scaling The \code{data.frame} returned by \code{compute_env_scaling()},
+#'   or \code{NULL} (in which case \code{env} is returned unchanged). For a model
+#'   fit with \code{env_autoscale = TRUE} this is \code{model$env_scaling}.
+#' @return \code{env} with the scaled predictor columns, as a \code{data.table}.
+#' @seealso \code{\link{compute_env_scaling}}, \code{\link{fit}}
+#' @examples
+#' # reproduce the standardization a model fit with env_autoscale = TRUE used:
+#' env <- data.frame(siteID = 1:3, year = 1L, temp = c(4, 6, 8), prec = c(700, 850, 1000))
+#' scaling <- compute_env_scaling(env)
+#' apply_env_scaling(env, scaling)
+#' @export
+apply_env_scaling = function(env, scaling) {
+  if (is.null(scaling)) return(env)
+  env = data.table::copy(data.table::as.data.table(env))
+  missing_vars = setdiff(scaling$variable, colnames(env))
+  if (length(missing_vars))
+    stop("env is missing environmental variable(s) the model was scaled on: ",
+         paste(missing_vars, collapse = ", "))
+  for (i in seq_len(nrow(scaling)))
+    set(env, j = scaling$variable[i],
+        value = (env[[scaling$variable[i]]] - scaling$center[i]) / scaling$scale[i])
+  env
+}
+
+backward = function(value, upper, lower) {
+  ratio <- t((t(value) - as.numeric(lower)) / (as.numeric(upper) - as.numeric(lower)))
+  # `qlogis` maps a value sitting exactly on a bound to +/-Inf, and one outside
+  # the bounds to NaN. Either silently poisons the whole model (every downstream
+  # tensor becomes NaN and the simulation collapses to zero). Clamp strictly
+  # inside (0, 1) so initialisation stays finite, and warn if an initial value
+  # was at or beyond its [lower, upper] range so the user can widen the bounds.
+  if (any(!is.na(ratio) & (ratio <= 0 | ratio >= 1))) {
+    warning("an initial parameter value is at or outside its [lower, upper] bound; ",
+            "clamping it to keep the model finite. Consider passing `lower`/`upper` ",
+            "to createProcess() to widen the range.", call. = FALSE)
+  }
+  eps <- 1e-6
+  ratio <- pmin(pmax(ratio, eps), 1 - eps)
+  stats::qlogis(ratio)
+}
+forward =  function(value, upper, lower) torch::torch_sigmoid(value) * (upper - lower) + lower
+
+init_species_parameters = function(type, N_species){
+  initLight = stats::runif(N_species, 0.45, 0.55)
+  if(type == "competition") {
+    init =
+      cbind(initLight,
+            stats::runif(N_species, min = 0.19, 0.21)) # 0.2 corresponds to 0 light at 50m2/ha basal area)
+  }
+  if(type == "growth") {
+    init =
+      cbind(initLight,
+            stats::runif(N_species, min = 0.045, 0.055))
+  }
+  if(type == "mortality") {
+    init =
+      cbind(stats::runif(N_species, min = -0.2, 0.2),
+            stats::runif(N_species, min = -0.2, 0.2),
+            stats::runif(N_species, min = -0.2, 0.2))
+  }
+  if(type == "regeneration") {
+    init = matrix(initLight, ncol = 1L)
+  }
+  return(init)
+}
+
+
+get_par_boundary = function(obj, type, upper = TRUE) {
+  if(upper) {
+    if(is.null(obj$upper)) {
+      upper = switch(type,
+                     #mortality = { c(0.93, 4.00) },
+                     mortality = { c(10.0, 10.0, 10.0) },
+                     growth = {c(0.99, 4.0)},
+                     regeneration = { 0.99 },
+                     competition = { c(0.7, 2.0)})
+    } else {
+      upper = obj$upper
+    }
+    return(upper)
+  } else {
+    if(is.null(obj$lower)) {
+      lower = switch(type,
+                     mortality = { c(-10.0, -10.0, -10.0) },
+                     #mortality = { c(0.011, 0.00) },
+                     growth =    {c(0.01, 0.01)},
+                     regeneration = { 0.01 },
+                     competition = { c(0.3, 0.0)})
+    } else {
+      lower = obj$lower
+    }
+    return(lower)
+  }
+}
