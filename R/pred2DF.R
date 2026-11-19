@@ -30,15 +30,22 @@
 #' `site`, `patch`, and `cohort`, corresponding to the processed site-level,
 #' patch-level, and cohort-level predictions, respectively.
 #'
+#' @seealso [FINN::predict.finn_class()] / [FINN::simulateForest()], which
+#'   call this function and return its result as `$wide` and `$long`
+#'
 #' @examples
-#' # a minimal prediction object of the shape pred2DF() expects
-#' # (normally produced by predict()/simulateForest()):
+#' # a minimal prediction object of the shape pred2DF() expects: one array
+#' # [site, year, species] per variable. predict()/simulateForest() build it
+#' # from the simulation and return the tables, so pred2DF() is rarely called
+#' # directly.
 #' metrics <- c("dbh", "ba", "trees", "growth", "mort", "reg", "r_mean_ha")
 #' arr <- array(1, dim = c(1, 2, 3), dimnames = list(1, 1:2, 1:3))  # [site, year, species]
 #' pred <- list(Predictions = list(Site = stats::setNames(
 #'   lapply(metrics, function(m) arr), metrics)))
 #' result <- pred2DF(pred, format = "long")
 #' head(result$site)
+#' # one column per variable instead of one row
+#' head(pred2DF(pred, format = "wide")$site, 3)
 #'
 #' @export
 pred2DF <- function(pred, format = "wide") {
@@ -106,7 +113,9 @@ pred2DF <- function(pred, format = "wide") {
       cohorts_array_i = pred$Predictions$Cohort$cohortID[[year_i]]
       # Timesteps that were not recorded (return_cohorts subset) stay NULL; the
       # list position still encodes the true year, so we simply skip the gaps.
-      if(is.null(cohorts_array_i)) next
+      # A step at which the stand was empty has a cohort array with no slots
+      # (dim [sites, patches, 0]); it holds no cohort to list either.
+      if(is.null(cohorts_array_i) || length(cohorts_array_i) == 0L) next
       # Set dimension names
       dim_names = c("siteID", "patchID", "species")
       # Convert the cohort-level array to a data frame
@@ -120,15 +129,17 @@ pred2DF <- function(pred, format = "wide") {
       # Convert dimension columns to integers
       for(dim_i in dim_names) cohort_temp_dt[[dim_i]] <- as.integer(cohort_temp_dt[[dim_i]])
 
-      # Remove rows where cohortID equals 0
-      #cohort_temp_dt <- cohort_temp_dt[cohortID != 0]
-      cohort_temp_dt <- cohort_temp_dt[cohort_temp_dt$cohortID != 0,]
-
-      # Get the indices of the cohortID in the cohort array
-      idx_mat <- matrix(nrow = 0, ncol = 3)
-      for(cohortID_i in cohort_temp_dt$cohortID) {
-        idx_mat = rbind(idx_mat, which(cohortID_i == cohorts_array_i, arr.ind = TRUE))
-      }
+      # as.data.frame.table() expands the array in its own index order, so the
+      # three Var columns already ARE the array indices - take them directly.
+      # (This used to search the whole array for each cohortID value, which was
+      # quadratic AND assumed a cohortID could occur only once in the array; ids
+      # are unique within a (site, patch), not globally, so a per-patch id
+      # matched in every patch and the table blew up. The third dimension is the
+      # cohort SLOT, not the species; the real species is filled in below and
+      # overwrites that column, which is why the indices are taken first.)
+      keep <- cohort_temp_dt$cohortID != 0
+      idx_mat <- as.matrix(cohort_temp_dt[keep, dim_names, with = FALSE])
+      cohort_temp_dt <- cohort_temp_dt[keep, ]
 
       # Add the year column to the data table
       cohort_temp_dt$year = year_i

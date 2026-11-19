@@ -4,7 +4,7 @@
 \alias{plot.FINNale}
 \title{Plot ALE curves of a FINN model}
 \usage{
-\method{plot}{FINNale}(x, process = NULL, scale = FALSE, ...)
+\method{plot}{FINNale}(x, process = NULL, scale = FALSE, species_names = NULL, ...)
 }
 \arguments{
 \item{x}{an object of class \code{FINNale} (returned by \code{\link[=ALE]{ALE()}}).}
@@ -16,6 +16,9 @@
 process x species rate so the effects are dimensionless and comparable (a shared
 y-axis is then used); if \code{FALSE} (default) the raw ALE is shown with free y-axes.}
 
+\item{species_names}{Species names for the legend (see \code{\link[=plot.finn_class]{plot.finn_class()}});
+\code{NULL} (default): the names the model keeps from \code{\link[=fit]{fit()}}.}
+
 \item{...}{currently ignored.}
 }
 \value{
@@ -26,4 +29,29 @@ Plots the accumulated local effect (ALE) curves produced by \code{\link[=ALE]{AL
 grid: one row per demographic process (growth, mortality, regeneration) and
 one column per environmental predictor. When several species are present,
 their curves are overlaid in the same panel as one coloured line each.
+}
+\examples{
+\dontshow{if (torch::torch_is_installed()) withAutoprint(\{ # examplesIf}
+library(data.table)
+# a small model fitted on two Oregon FIA sites (see ?fit), then its ALE curves
+sites <- 1:2
+Nsp   <- max(fia_obs_dt$species)
+init  <- makeInitCohorts(fia_init_trees[siteID \%in\% sites], Nspecies = Nsp)
+FINN.seed(1)
+m <- finn(N_species = Nsp, recruits_dbh = 12.9,
+          growth_process       = createProcess(~ temp + prec, growth),
+          mortality_process    = createProcess(~ temp + prec, mortality),
+          regeneration_process = createProcess(~ temp + prec, regeneration_capped))
+fit(m, data = fia_obs_dt[siteID \%in\% sites], env = fia_env_dt[siteID \%in\% sites],
+    init_cohort = init, epochs = 1L, patches = 4, patch_size = 0.06,
+    plot_progress = FALSE)
+
+ale <- ALE(m, plot = FALSE)
+plot(ale, process = "growth")
+# all three processes on a common, dimensionless scale
+plot(ale, scale = TRUE)
+\dontshow{\}) # examplesIf}
+}
+\seealso{
+\code{\link[=ALE]{ALE()}}
 }

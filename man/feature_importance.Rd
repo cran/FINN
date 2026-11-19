@@ -31,10 +31,11 @@ feature_importance(
 
 \item{sim_seed}{(\code{integer(1)}|\code{NULL})\cr torch seed for common random numbers across runs.}
 
-\item{env_autoscale}{(\code{logical(1)})\cr see \code{\link[=ALE]{ALE()}}. \code{TRUE} (default) leaves \code{predict()} to
+\item{env_autoscale}{(\code{logical(1)})\cr see \code{\link[=ALE]{ALE()}}. \code{TRUE} (default) leaves
+\code{\link[=predict.finn_class]{predict()}} to
 rescale raw \code{env} internally; \code{FALSE} treats \code{env} as already on the model scale.}
 
-\item{...}{passed to \code{\link[=predict]{predict()}} (e.g. \code{patches}, \code{patch_size}).}
+\item{...}{passed to \code{\link[=predict.finn_class]{predict()}} (e.g. \code{patches}, \code{patch_size}).}
 }
 \value{
 a named list (one per process) of data.frames with columns
@@ -63,4 +64,35 @@ different formulas get different variable sets. Common random numbers
 (\code{sim_seed}, applied to the torch simulation RNG) make the stochastic
 mortality/regeneration draws shared across the reference and permuted runs,
 so a driver with no effect returns ~0.
+}
+\examples{
+\dontshow{if (torch::torch_is_installed()) withAutoprint(\{ # examplesIf}
+library(data.table)
+# a small model fitted on three Oregon FIA sites (?fia_obs_dt, ?fit); the NN
+# variant is the same call with `hidden = c(10, 10)` on the process
+sites <- 1:3
+Nsp   <- max(fia_obs_dt$species)
+init  <- makeInitCohorts(fia_init_trees[siteID \%in\% sites], Nspecies = Nsp)
+FINN.seed(1)
+m <- finn(
+  N_species            = Nsp, recruits_dbh = 12.9,
+  growth_process       = createProcess(~ temp + prec, FINN::growth,
+                                       optimizeSpecies = TRUE, optimizeEnv = TRUE),
+  mortality_process    = createProcess(~ temp + prec, FINN::mortality,
+                                       optimizeSpecies = TRUE, optimizeEnv = TRUE),
+  regeneration_process = createProcess(~ temp + prec, FINN::regeneration,
+                                       optimizeSpecies = TRUE, optimizeEnv = TRUE))
+fit(m, data = fia_obs_dt[siteID \%in\% sites], env = fia_env_dt[siteID \%in\% sites],
+    init_cohort = init, epochs = 2L, patches = 4, patch_size = 0.06, plot_progress = FALSE)
+
+# permutation importance: how much the simulated rate of a process shifts
+# when a driver is shuffled between sites and years. `nperm` is small here
+# to keep the example quick; use more for a real reading.
+fi <- feature_importance(m, nperm = 2L, seed = 1L)
+head(fi$growth)
+# `method = "sobol"` gives the dimensionless Sobol-style score instead
+\dontshow{\}) # examplesIf}
+}
+\seealso{
+\code{\link[=summary.finn_class]{summary.finn_class()}} (\code{importance = "permutation"}), \code{\link[=ALE]{ALE()}}
 }

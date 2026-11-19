@@ -29,15 +29,32 @@ toy_tree_dt <- function() {
   )
 }
 
-# Fit a tiny FINN model on a 4-site subset of the bundled FIA extdata (the real
+# The bundled FIA tables on a THREE-STEP axis, one step per inventory: env
+# years 0, 1, 2 and the two remeasurements at years 1 and 2, without
+# `period_length`. The datasets themselves are annual (env 1..22, observations
+# at years 10 and 20 with period_length 10); this compressed copy is only for the
+# tests of the engine's step bookkeeping (anchors, windows, observed recruits,
+# input checks), which name individual timesteps and are about the mechanics,
+# not about the data. The climate is static, so any three rows of env are the
+# same climate.
+fia_census_steps <- function(sites = 1:4) {
+  obs <- data.table::copy(FINN::fia_obs_dt[siteID %in% sites])
+  obs[, year := data.table::frank(year, ties.method = "dense"), by = siteID]
+  obs[, period_length := NULL]
+  env <- data.table::copy(FINN::fia_env_dt[siteID %in% sites & year %in% 1:3])
+  env[, year := year - 1L]
+  list(obs = obs, env = env, it = data.table::copy(FINN::fia_init_trees[siteID %in% sites]),
+       Nsp = max(FINN::fia_obs_dt$species))
+}
+
+# Fit a tiny FINN model on a 4-site subset of the bundled FIA datasets (the real
 # input format). Torch-gated: callers MUST skip_if_no_torch() first. Returns the
 # fitted model together with the env / init_cohort it was fit on, so the
 # integration test and the xAI smoke tests can share one small, ~1s setup.
 fit_toy_finn <- function(epochs = 2L, n_sites = 4L) {
-  ext <- function(f) system.file("extdata", f, package = "FINN")
-  obs <- data.table::fread(ext("fia_obs_dt.csv"))
-  env <- data.table::fread(ext("fia_env_dt.csv"))
-  it  <- data.table::fread(ext("fia_init_trees.csv"))
+  obs <- FINN::fia_obs_dt
+  env <- FINN::fia_env_dt
+  it  <- FINN::fia_init_trees
 
   sites <- utils::head(sort(unique(obs$siteID)), n_sites)
   obs <- obs[siteID %in% sites]
@@ -56,7 +73,7 @@ fit_toy_finn <- function(epochs = 2L, n_sites = 4L) {
   )
   suppressMessages(
     fit(m, env = env, data = obs, init_cohort = init, device = "cpu",
-        epochs = epochs, patches = 2, patch_size = 0.06, lr = 0.01, plot_progress = FALSE)
+        epochs = epochs, patches = 4, patch_size = 0.06, lr = 0.01, plot_progress = FALSE)
   )
   list(model = m, env = env, init = init, obs = obs, Nsp = Nsp)
 }

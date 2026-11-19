@@ -43,8 +43,8 @@ for growth, a binomial for mortality, a negative binomial for
 regeneration.
 
 <div class="figure" style="text-align: center">
-<img src="FINN-overview.jpg" alt="FINN's structure. Each timestep, the current cohorts (their size, species and number) pass through the four demographic processes (competition, growth, mortality and regeneration) to produce the next cohorts and the stand-level outputs (DBH, basal area, tree numbers, demographic rates). The environment feeds growth, mortality and regeneration; each of those processes can be a mechanistic function, a neural network, or both (gear / network icons), and each is fit with its own likelihood (Gaussian for growth, binomial for mortality, negative binomial for regeneration). Figure from K&lt;U+00E4&gt;ber &amp; Pichler (2026)." width="100%" />
-<p class="caption">FINN's structure. Each timestep, the current cohorts (their size, species and number) pass through the four demographic processes (competition, growth, mortality and regeneration) to produce the next cohorts and the stand-level outputs (DBH, basal area, tree numbers, demographic rates). The environment feeds growth, mortality and regeneration; each of those processes can be a mechanistic function, a neural network, or both (gear / network icons), and each is fit with its own likelihood (Gaussian for growth, binomial for mortality, negative binomial for regeneration). Figure from K<U+00E4>ber & Pichler (2026).</p>
+<img src="FINN-overview.jpg" alt="FINN's structure. Each timestep, the current cohorts (their size, species and number) pass through the four demographic processes (competition, growth, mortality and regeneration) to produce the next cohorts and the stand-level outputs (DBH, basal area, tree numbers, demographic rates). The environment feeds growth, mortality and regeneration; each of those processes can be a mechanistic function, a neural network, or both (gear / network icons), and each is fit with its own likelihood (Gaussian for growth, binomial for mortality, negative binomial for regeneration). Figure from Pichler &amp; Käber (2026)." width="100%" />
+<p class="caption">FINN's structure. Each timestep, the current cohorts (their size, species and number) pass through the four demographic processes (competition, growth, mortality and regeneration) to produce the next cohorts and the stand-level outputs (DBH, basal area, tree numbers, demographic rates). The environment feeds growth, mortality and regeneration; each of those processes can be a mechanistic function, a neural network, or both (gear / network icons), and each is fit with its own likelihood (Gaussian for growth, binomial for mortality, negative binomial for regeneration). Figure from Pichler & Käber (2026).</p>
 </div>
 
 This vignette builds a **fully mechanistic** model from known parameters
@@ -58,17 +58,70 @@ you want to learn how a hybrid Dynamic Vegetation Model looks like and
 how you can build your own for inference and prediction FINN is the
 right tool and these vignettes will show you how to do it.
 
-# Installation
+## Three levels of hybridisation
 
-The development version of FINN can be installed from GitHub. Currently
-we are in an early stage of development and the package is not yet
-available on CRAN. If you encounter problems running the code or
-understanding the documentation, please let us know by opening an issue
-on the [GitHub repository](https://github.com/FINNverse/FINN).
+"Mechanistic, a neural network, or a mixture of the two" is a choice you make
+**per process**, and it has three settings. All three are written the same way,
+all three are calibrated end-to-end by the same `fit()` call, and nothing else in
+the model changes when you move between them.
 
 
 ``` r
-devtools::install_github("https://github.com/FINNverse/FINN")
+# Level 0 - fully mechanistic. The process equation is FINN::growth, and the
+# environmental response is one coefficient per species and per covariate: a
+# classic niche model, interpretable coefficient by coefficient.
+createProcess(~ temp + prec, FINN::growth,
+              optimizeSpecies = TRUE, optimizeEnv = TRUE)
+
+# Level 1 - a network for the environmental response only. The process equation
+# and the species-specific process parameters stay mechanistic; only the map from
+# environment to a per-species effect becomes a small feed-forward network. Use
+# this when you believe the demography but not the shape of the niche.
+createProcess(~ temp + prec, FINN::growth, hidden = c(25L))
+
+# Level 2 - a network in place of the process equation itself. The network sees
+# the cohort, its species and the site's environment, and returns the rate
+# directly; the inverse link that keeps it a valid rate is applied for you.
+createHybrid(~ temp + prec, transformer = FALSE, hidden = c(50L, 50L))
+```
+
+The levels are named after Pichler & Käber (2026), and the trade-off between them
+is the usual one. Level 0 gives you coefficients you can read and defend, and it
+extrapolates the way its equations say it should. Level 2 gives the data the most
+freedom and the least structure to lean on, so it needs the most data and tells
+you the least about *why*. Level 1 is the middle: the demography is still yours,
+the niche is the model's.
+
+Two practical notes. The species parameters at level 1 remain per species, so a
+rare species still gets its own demography even where the network has little to
+learn from; that is often the reason to prefer level 1 over level 2 on inventory
+data. And whatever level you choose, the tools that say what the environmental
+response actually learned are the same — `ALE()`, `conditionalEffects()` and
+`feature_importance()` work on a network exactly as they do on a coefficient, which
+is what makes a level-1 or level-2 process arguable rather than merely accurate.
+
+This vignette stays at level 0 throughout. [Fitting FINN to forest inventory
+data](D-Fit_to_FIA.html) fits a level-2 growth process to real data, and [the
+mortality vignette](E-Mortality.html) does the same for mortality.
+
+# Installation
+
+Install the released version of FINN from CRAN:
+
+
+``` r
+install.packages("FINN")
+```
+
+Or the development version from GitHub. If you encounter problems running
+the code or understanding the documentation, please let us know by
+opening an issue on the
+[GitHub repository](https://github.com/FINNverse/FINN).
+
+
+``` r
+# install.packages("devtools")
+devtools::install_github("FINNverse/FINN")
 ```
 
 # Run the model
@@ -264,9 +317,10 @@ noisy realisation. Averaging over many patches creates a smooth
 stand-level aggregation of the forest state.
 
 Aggregation of patches is done internally. simulateForest() returns
-patch-averaged, stand-level results in $long$site. The mean() in the
-plotting code below only collapses the site dimension, which matters when you
-simulate more than one site.
+patch-averaged, stand-level results in $long$site: one row per site, year,
+species and variable. Basal area (`ba`, m²) and tree numbers (`trees`) are per
+patch, here 0.1 ha, so multiply by 10 for values per hectare; `r_mean_ha`, the
+expected recruitment, is already per hectare.
 
 If you need more than the stand-level averages, set return_cohorts to keep the
 raw per-cohort state for the timesteps you choose. This records each cohort's
@@ -275,39 +329,53 @@ TRUE for every step, "last" for the final one, or a vector of timesteps such
 as c(1, 250, 500). Those come back in $long$cohort and $wide$cohort. It is
 FALSE by default because storing every cohort at every timestep is expensive.
 
+`plot()` draws a simulation: one panel per variable and one line per species,
+averaged over the sites, and the stand total of `ba` and `trees` as a dashed
+line. By default it shows `ba`, `dbh` and `trees`; `response` chooses others.
+The run with a single patch:
+
 
 ``` r
-for(i in c("patches_1", "patches_100")){
-  # $long$site is already averaged over patches; this mean() collapses sites
-  p_dat <- predictions[[i]]$long$site[, .(value = mean(value)), by = .(year, species, variable)]
-  p_dat[, variable2 := factor(
-    variable,
-    levels = c("dbh", "ba", "trees", "AL", "growth", "mort", "reg", "r_mean_ha"),
-    labels =  c("avg. DBH [cm]", "Basal Area [m2/ha]", "Trees [N/ha]",
-                "Available Light [%]", "Growth [cm/yr]", "Mortality [%]",
-                "Reg. Count [N/ha]", "Reg. Mean [N/ha]")
-    ),]
-  p_dat[variable %in% c("ba", "trees"), value := value/patch_size,]
-  p <- ggplot(p_dat[year <= 100], aes(x = year, y = value, color = factor(species))) +
-  geom_line() +
-  theme_minimal() +
-  labs(x = "Year", y = "Value") +
-  coord_cartesian(ylim = c(0, NA)) +
-  facet_wrap(~variable2, scales = "free_y", ncol = 2, strip.position = "left") +
-  theme(
-    axis.title.y = element_blank(),
-    strip.placement = "outside",
-    strip.text.y.left = element_text(angle = 90)
-  ) +
-  guides(color = guide_legend(title = "Species", override.aes = list(linewidth = 5), ncol = 2, title.position = "top")) +
-  scale_color_discrete(name = "Species") +
-  ggtitle(paste0("patches = ",gsub("patches_", "", i)))
-
-  print(p)
-}
+vars <- c("ba", "dbh", "trees", "growth", "mort", "r_mean_ha")
+plot(predictions$patches_1, response = vars)
 ```
 
-<img src="A/A-plot-patches-1.png" style="display: block; margin: auto;" /><img src="A/A-plot-patches-2.png" style="display: block; margin: auto;" />
+<img src="A/A-plot-patches-1-1.png" style="display: block; margin: auto;" />
+
+and the run with 100 patches, the same model under the same disturbances:
+
+
+``` r
+plot(predictions$patches_100, response = vars)
+```
+
+<img src="A/A-plot-patches-100-1.png" style="display: block; margin: auto;" />
+
+The single patch jumps with every recruitment pulse, death and disturbance; the
+mean over 100 patches shows the stand. Each disturbance clears most of it, the
+total basal area (dashed) drops towards zero, and the most light-demanding
+species 5 recruits in a burst before the stand closes again. Without
+disturbance the stand would develop as in the run from bare ground below.
+
+### From bare ground
+
+A run from an empty stand needs no environment table of its own:
+`simulateForest(bare_ground = TRUE)` holds the climate constant at its mean,
+over the sites of `env` or, for a fitted model, of the environment it was fitted
+on, and runs for `years` years without disturbance. `plot()` draws such a run as
+a succession, one panel per site, labelled with its climate:
+
+
+``` r
+succession <- simulateForest(simulationModel, env = env_dt, bare_ground = TRUE,
+                             years = 500, patches = 100)
+plot(succession)
+```
+
+<img src="A/A-bare-ground-1.png" style="display: block; margin: auto;" />
+
+The light-demanding species 4 and 5 come first, species 3 and 2 follow, and the
+shade-tolerant species 1 dominates the mature stand.
 
 
 ``` r
@@ -321,7 +389,7 @@ sessionInfo()
 #> LAPACK: /Library/Frameworks/R.framework/Versions/4.5-arm64/Resources/lib/libRlapack.dylib;  LAPACK version 3.12.1
 #> 
 #> locale:
-#> [1] C
+#> [1] en_US.UTF-8/en_US.UTF-8/en_US.UTF-8/C/en_US.UTF-8/en_US.UTF-8
 #> 
 #> time zone: Europe/Berlin
 #> tzcode source: internal
@@ -330,7 +398,7 @@ sessionInfo()
 #> [1] stats     graphics  grDevices utils     datasets  methods   base     
 #> 
 #> other attached packages:
-#> [1] ggplot2_3.5.2     data.table_1.17.8 FINN_0.1.0       
+#> [1] ggplot2_3.5.2       data.table_1.18.6.1 FINN_0.2.0         
 #> 
 #> loaded via a namespace (and not attached):
 #>  [1] vctrs_0.6.5        cli_3.6.6          knitr_1.50         rlang_1.2.0       
@@ -338,7 +406,7 @@ sessionInfo()
 #>  [9] coro_1.1.0         labeling_0.4.3     glue_1.8.0         bit_4.6.0         
 #> [13] ps_1.9.1           scales_1.4.0       grid_4.5.0         abind_1.4-8       
 #> [17] evaluate_1.0.5     tibble_3.3.0       lifecycle_1.0.5    compiler_4.5.0    
-#> [21] dplyr_1.1.4        RColorBrewer_1.1-3 Rcpp_1.1.0         pkgconfig_2.0.3   
+#> [21] dplyr_1.1.4        RColorBrewer_1.1-3 Rcpp_1.1.2         pkgconfig_2.0.3   
 #> [25] farver_2.1.2       R6_2.6.1           tidyselect_1.2.1   pillar_1.11.0     
 #> [29] callr_3.7.6        magrittr_2.0.3     withr_3.0.2        tools_4.5.0       
 #> [33] bit64_4.6.0-1      gtable_0.3.6

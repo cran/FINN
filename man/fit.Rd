@@ -2,7 +2,7 @@
 % Please edit documentation in R/finn-class.R
 \name{fit}
 \alias{fit}
-\title{Fit FINN}
+\title{Estimate the parameters of a FINN model}
 \usage{
 fit(
   model,
@@ -14,14 +14,18 @@ fit(
   init_cohort = NULL,
   epochs = 20L,
   lr = 0.01,
-  lr_scheduler = "none",
-  lr_scheduler_params = list(),
-  loss = c(dbh = "mse", ba = "mse", trees = "poisson", growth = "mse", mortality =
-    "binomial", regeneration = "nbinom"),
-  weights = "auto",
-  optimizer = optim_ignite_adam,
   batchsize = NULL,
+  loss_family = c(dbh = "mse", ba = "mse", trees = "poisson", growth = "mse", mortality =
+    "binomial", regeneration = "nbinom"),
+  loss_aggregation = NULL,
+  loss_resolution = c("site", "tree"),
+  loss_weights = "auto",
+  weight_scale = TRUE,
+  loss_recruit = c("simulated", "observed"),
+  tree_data = NULL,
+  control = finnControl(),
   device = c("cpu", "gpu"),
+  threads = NULL,
   update_step = 1L,
   start_time = 1L,
   plot_progress = TRUE,
@@ -30,188 +34,493 @@ fit(
   shuffle = TRUE,
   record_gradients = FALSE,
   env_autoscale = TRUE,
-  clip_norm = 2,
-  ...
+  nonfinite = c("drop_term", "skip_step"),
+  reanchor = FALSE,
+  anchor_cohorts = NULL,
+  anchor_mode = "replace",
+  anchor_min_dbh = NULL,
+  teacher_forcing = FALSE,
+  rb_gradient = TRUE,
+  trees_offset = 0.01,
+  holdout = NULL,
+  ...,
+  loss = NULL
 )
 }
 \arguments{
-\item{model}{(\code{finn_class})\cr Object of class \code{finn_class} created by \link{finn}.}
+\item{model}{(\code{finn_class})\cr The model built by \code{\link[=finn]{finn()}}.}
 
-\item{data}{(\code{data.table|data.frame})\cr Data about demographic rates and stand
-variables must be passed as \code{data.table} or \code{data.frame}.
+\item{data}{(\code{data.frame})\cr The observations: one row per site, census year
+and species, with the columns \code{siteID}, \code{year}, \code{species}, \code{dbh}, \code{ba},
+\code{trees}, \code{growth}, \code{mort} and \code{reg}; optionally \code{period_length},
+\code{n_at_risk} and \code{growth_n}. \code{NA} marks a response that was not observed
+and is left out of the comparison. \code{\link[=makeObsData]{makeObsData()}} and
+\code{\link[=resolveSiteIDs]{resolveSiteIDs()}} build this table from a tree list. The columns,
+their units, missing values and incomplete series are explained in
+\link{finn_data}, with the bundled \link{fia_obs_dt} as the example.}
 
-Optional columns that change how the responses are scored:
-\itemize{
-\item \code{period_length} — how many simulated timesteps each observation's
-inventory interval spans. The rate responses (\code{growth}, \code{mortality}) are
-then compared against the model's \strong{mean} over that interval, and
-\code{regeneration} against its \strong{sum} (recruits accumulate). Absent or \code{NA}
-means each observation is compared against a single timestep. NOTE: this
-must currently be the SAME for every site — a per-site interval is not
-supported yet, so inventories with varying remeasurement gaps need
-filtering to a constant interval first.
-\item \code{n_at_risk} — trees behind each observed \code{mortality} proportion; used
-to weight the binomial term (see \code{weights}).
-\item \code{growth_n} — trees behind each observed \code{growth} mean; used to weight
-the squared-error term, since the variance of a mean is \eqn{\sigma^2/n}.
-}}
+\item{env}{(\code{data.frame})\cr The environment of every site and simulated
+year: one row per \code{siteID} and \code{year}, plus one column per predictor (for
+the bundled FIA data \code{temp} and \code{prec}, annual mean temperature and
+precipitation; see \link{fia_env_dt}). The rows are the simulated time steps,
+so \code{env} must cover every year from the first step to the last
+observation; the predictors are in natural units and standardised
+internally (\code{env_autoscale}). See \link{finn_data}.}
 
-\item{env}{(\code{data.table|data.frame})\cr Data with environmental covariates must be passed as \code{data.table} or \code{data.frame}.}
+\item{disturbance}{(\code{data.frame} or \code{NULL})\cr Optional disturbances: one
+row per \code{siteID} and \code{year} with the column \code{intensity}, the probability
+(0 to 1) that a patch of that site loses all its trees in that year. Must
+have the same sites and years as \code{env}. \code{NULL} (default): no disturbance.
+See \link{finn_data}.}
 
-\item{disturbance}{(\code{data.table|data.frame})\cr Data with disturbance rates must be passed as \code{data.table} or \code{data.frame}.}
+\item{patches}{(\code{integer(1)})\cr Number of patches per site when the fit
+starts from bare ground (\code{init_cohort = NULL}). Default \code{100}. Ignored,
+with a warning when it differs, as soon as \code{init_cohort} is given: the
+patch count then comes from the initial cohorts. The patch count of the
+fit is stored as \code{model$patches}; \code{\link[=simulateForest]{simulateForest()}} and
+\code{\link[=evaluate]{evaluate()}} take it when their \code{patches} is not given.}
 
-\item{patches}{(\code{integer(1)})\cr Number of patches.}
+\item{patch_size}{(\code{numeric(1)})\cr Area of one patch in ha. Default \code{0.1}.
+Use the plot size of the inventory (the bundled FIA data: \code{0.06}). A
+model that was fitted or simulated with another patch size before gives a
+warning.}
 
-\item{patch_size}{(\code{numeric(1)})\cr Patch size.}
+\item{init_cohort}{(\code{CohortMat})\cr The trees of every site at the first
+census, from \code{\link[=makeInitCohorts]{makeInitCohorts()}}. \code{NULL} (default) starts every
+site from bare ground with \code{patches} empty patches (no stems). See \link{finn_data}.}
 
-\item{init_cohort}{(\code{CohortMat})\cr Initial cohort matrix of class \code{CohortMat}, created by \link{CohortMat}}
+\item{epochs}{(\code{integer(1)})\cr Number of passes over the data. Default
+\code{20}; a real calibration takes hundreds, until the parameters stop moving.
+\code{epochs = 0} runs the set-up only (data tensors, \code{loss_baseline},
+\code{loss_weights}) and trains nothing.}
 
-\item{epochs}{(\code{integer(1)})\cr Number of iteration steps.}
+\item{lr}{(\code{numeric(1)})\cr Learning rate, the size of a parameter step.
+Default \code{0.01}. Lower it when the losses oscillate; see also
+\code{\link[=finnControl]{finnControl()}} for a learning-rate schedule.}
 
-\item{lr}{(\code{numeric(1)})\cr Learning rate of the optimizer.}
+\item{batchsize}{(\code{integer(1)})\cr Number of sites simulated between two
+parameter updates. \code{NULL} (default) takes all sites at once. Smaller
+batches use less memory and update more often per epoch.}
 
-\item{lr_scheduler}{(\verb{character(1)|function})\cr Learning-rate schedule applied
-on top of the constant \code{lr} above. \code{"none"} (default) keeps \code{lr} constant,
-reproducing the previous behavior exactly. Built-ins: \code{"step"} (decay by
-\code{gamma} every \code{step_size} epochs), \code{"exponential"} (multiply by \code{gamma} every
-epoch), \code{"cosine"} (cosine-anneal to \code{eta_min} over \code{T_max} epochs),
-\code{"plateau"} (reduce by \code{factor} after \code{patience} epochs without improvement
-in the total loss). Advanced: pass a \verb{function(optimizer)} returning a
-\code{torch} lr scheduler object (must implement \verb{$step()}).}
+\item{loss_family}{(named \code{character})\cr The likelihood each response is
+compared with: \code{dbh} and \code{ba} by squared error (\code{"mse"}), \code{trees} by a
+Poisson, \code{growth} by squared error, \code{mortality} by a binomial, recruitment
+(\code{regeneration}) by a negative binomial. The defaults are robust in most
+cases; name only what departs from them, e.g. \code{c(trees = "nbinom")}, or
+\code{"none"} to leave a response out. See \link{finn_loss}.}
 
-\item{lr_scheduler_params}{(\code{list()})\cr Tuning overrides for the scheduler
-chosen via \code{lr_scheduler}, e.g. \code{list(step_size = 50, gamma = 0.5)} for
-\code{"step"}, \code{list(T_max = 200)} for \code{"cosine"}, \code{list(factor = 0.5, patience = 20)} for \code{"plateau"}. Unset entries fall back to defaults scaled off
-\code{epochs}/\code{lr}.}
+\item{loss_aggregation}{(named \code{character} or \code{list})\cr How the simulated
+cohorts are summarised before they meet an observation: the default is
+the mean over cohorts for \code{dbh}, \code{growth} and \code{mortality} and the sum for
+\code{ba}, \code{trees} and \code{regeneration}, which matches the tables
+\code{\link[=makeObsData]{makeObsData()}} builds. The alternatives (\code{"size_classes"},
+\code{"quantiles"}, \code{"tree"}) are described in \link{finn_loss}.}
 
-\item{loss}{(\code{character(6)})\cr Named vector of the different losses. Names should be \code{dbh}, \code{ba}, \code{trees}, \code{growth}, \code{mortality}, and \code{regeneration}. Supported losses are \code{mse}, \code{poisson}, \code{nbinom}, \code{gaussian}, and \code{binomial}. \code{binomial} is a Bernoulli/binomial negative log-likelihood intended for \code{mortality}; it expects both the prediction and the observation to be proportions in [0, 1].}
+\item{loss_resolution}{(\code{character(1)})\cr Whether \code{growth} and \code{mortality}
+are scored per site, year and species (\code{"site"}, default) or per
+individual simulated tree (\code{"tree"}, which needs \code{tree_data} with a
+\code{cohortID} column). See \link{finn_loss}.}
 
-\item{weights}{(\code{"auto"} or \code{numeric(6)})\cr Weights of the six losses, in the
-order \code{dbh}, \code{ba}, \code{trees}, \code{growth}, \code{mortality}, \code{regeneration}.
+\item{loss_weights}{(\code{"auto"} or \code{numeric(6)})\cr The weight of each
+response in the sum of the six losses, in the order \code{dbh}, \code{ba}, \code{trees},
+\code{growth}, \code{mortality}, \code{regeneration}. \code{"auto"} (default) makes the six
+comparable by dividing each by its intercept-only baseline, so no response
+drowns the others; a numeric vector then multiplies these balanced terms
+(\code{c(1, 1, 1, 2, 1, 1)} gives \code{growth} twice the weight). Before 0.2.0 the
+argument was called \code{weights}, which is still accepted with a warning.
+See \link{finn_loss}.}
 
-\strong{Weights must account for the raw scale of each loss, not just its
-importance.} The six terms are summed, and their raw magnitudes differ by
-orders of magnitude: on the bundled FIA data \code{dbh} is an MSE in cm^2 (~430
-at the start of training) while \code{growth} is an MSE on a ratio (~0.03) — a
-factor of ~1e4. Weights chosen by importance alone are therefore dominated
-by whichever response happens to have the largest units, and the rest
-receive too little gradient to learn from. With equal weights, \code{dbh} takes
-~87\% of the FIA objective and \code{growth} ~1\%; \code{growth} then never improves.
+\item{weight_scale}{(\code{logical(1)} or \code{character(1)})\cr Whether a numeric
+\code{loss_weights} vector applies to the baseline-balanced losses (\code{TRUE} or
+\code{"auto"}, default) or to the raw, unbalanced losses (\code{FALSE} or \code{"raw"},
+the meaning of \code{weights} before 0.2.0). See \link{finn_loss}.}
 
-\code{"auto"} (the default) fixes this without needing to know the units. Each
-loss is divided by its \strong{intercept-only baseline} — the loss you would get
-by predicting the single best constant (the null model). Every term then
-measures the same thing on the same scale: the fraction of its own null
-deviance. For a squared-error term the baseline is exactly \eqn{var(y)}, so
-this reduces to scaling by \eqn{1/sd(y)^2}; but it generalises to the
-Poisson, negative-binomial and binomial terms, where a standard deviation is
-not the right scale. It is the same idea as \code{env_autoscale = TRUE}, applied
-to the responses rather than the predictors.
+\item{loss_recruit}{(\code{character(1)})\cr Where the recruits of the simulated
+stand come from during the fit. \code{"simulated"} (default): from the
+regeneration process, which is estimated with the rest. \code{"observed"}: the
+observed recruitment (\code{reg} in \code{data}) is fed into the simulation, the
+regeneration process is frozen and left out of the loss, and growth and
+mortality are estimated on a stand that recruits what was observed -- the
+first stage of a staged calibration, see \link{recruitment}. Before 0.2.0 the
+argument was called \code{recruits}, which is still accepted with a warning.
+See \link{finn_loss}.}
 
-A useful side effect: the per-response values in \code{m$history} become directly
-interpretable as \strong{"how much better than the mean"} — \code{1} is no better than
-the intercept, below \code{1} is better, above \code{1} is worse. The baselines are
-stored in \code{m$loss_baseline}, the resulting weights in \code{m$loss_weights}, and
-both are reported once when fitting starts.
+\item{tree_data}{(\code{data.frame} or \code{NULL})\cr Individual observed trees, one
+row per tree and census, only needed to score growth or mortality per
+tree (\code{loss_aggregation = "tree"} or \code{loss_resolution = "tree"}). Unlike
+\code{data}, which holds one row per site, year and species, it holds the
+trees themselves. Columns and the two per-tree routes: \link{finn_loss} and
+\link{finn_data}.}
 
-Passing a \code{numeric(6)} uses those weights as-is and disables the scaling.
-On the FIA example, balancing the objective is worth ~+0.24 Spearman on
-held-out \code{growth} — far more than tuning \code{lr} or \code{epochs}. See the
-"Fitting FINN to forest inventory data" vignette.}
+\item{control}{(\code{finnControl})\cr Settings of the optimizer: the optimizer
+itself, a learning-rate schedule and its parameters, gradient clipping.
+The defaults of \code{\link[=finnControl]{finnControl()}} are robust in most cases.}
 
-\item{optimizer}{(\code{torch_optimizer_generator})\cr Optimizer from the \code{torch} package.}
+\item{device}{(\code{character(1)})\cr \code{"cpu"} (default) or \code{"gpu"}; \code{"cuda"} is
+accepted as a synonym for \code{"gpu"}. Only NVIDIA cards are supported, and a
+card does not always pay: see the section on speed below.}
 
-\item{batchsize}{(\code{integer(1)})\cr Batch size, model will be trained in random batch sizes of the data to preserve memory and improve convergence.}
+\item{threads}{(\code{integer(1)} or \code{NULL})\cr torch's intra-op thread count
+during the fit. \code{NULL} (the default) leaves torch's setting alone, including
+one made through \code{OMP_NUM_THREADS} or \code{\link[torch:threads]{torch::torch_set_num_threads()}}.
+Extra threads rarely pay; \code{threads = 1} is the considerate choice when
+several fits share a machine. The previous count is restored afterwards
+where torch allows it (OpenMP builds, e.g. Linux). torch's native backend
+(macOS) accepts one change per session, so there the session keeps the
+count \code{fit()} set, and a count fixed earlier in the session cannot be
+changed (\code{fit()} then says so).}
 
-\item{device}{(\code{character(1)})\cr Should the model be fitted on the CPU or the GPU (Graphic card). Support is only for NVIDIA GPUs available.}
+\item{update_step}{(\code{integer(1)})\cr Every how many simulated years the
+gradient is cut (truncated backpropagation through time). Default \code{1}: a
+loss sees the processes of its own year only. The parameters are updated
+once per batch, with the gradients of all cuts added up. A loss is only
+scored at a year that is a multiple of \code{update_step}, so an observation
+year off that grid is not scored, and \code{fit()} stops when none is on it.
+The simulated state runs on uncut. Larger values let the loss see a
+longer stretch of the trajectory at a higher cost and with fading
+gradients.}
 
-\item{update_step}{(\code{integer(1)})\cr Number of steps for which the gradient should be calculated. Automatic differentation becomes slow for larger update steps and the risk of vanishing gradients increases.}
+\item{start_time}{(\code{integer(1)})\cr Reserved for a burn-in: the simulated
+year from which observations are scored. In 0.2.0 it has no effect --
+every observation year in \code{data} is scored -- and a value other than \code{1}
+gives a warning. Start \code{env} at the first year you want simulated and
+leave out of \code{data} what should not be scored; see \link{finn_data}.}
 
-\item{start_time}{(\code{integer(1)})\cr Starting from which year should the model be fitted. Can be used to use on burn-in.}
+\item{plot_progress}{(\code{logical(1)})\cr Draw the losses of every response
+per epoch while fitting, each as a fraction of its value in the first
+epoch. Default \code{TRUE}.}
 
-\item{plot_progress}{(\code{logical(1)})\cr Plot fitting progress (losses) or not.}
+\item{folder}{(\code{character(1)} or \code{NULL})\cr Folder in which the model is
+saved every \code{checkpoints} epochs (\verb{epoch_<n>model.pt}, readable with
+\code{torch::torch_load()}). \code{NULL} (default): no checkpoints.}
 
-\item{folder}{(\code{character(1)})\cr Path to folder for saving checkpoint models. If \code{NULL}, no models will be saved during the training.}
+\item{checkpoints}{(\code{integer(1)})\cr Every how many epochs the parameters are
+recorded in \code{model$param_history} and, with \code{folder}, the model is saved.
+Default \code{100}.}
 
-\item{checkpoints}{(\code{integer(1)})\cr Interval size in epochs for saving checkpoint models.}
+\item{shuffle}{(\code{logical(1)})\cr Draw the batches in a new random order
+every epoch. Default \code{TRUE}.}
 
-\item{shuffle}{(\code{logical(1)})\cr Shuffle data or not.}
+\item{record_gradients}{(\code{logical(1)})\cr Also record the gradients of every
+parameter at each checkpoint, in \code{model$gradients}. Default \code{FALSE}; the
+record can get large.}
 
-\item{record_gradients}{(\code{logical(1)})\cr Record the gradients of all parameters or not. Can get large for many epochs.}
+\item{env_autoscale}{(\code{logical(1)} or \code{character})\cr How the predictors in
+\code{env} are standardised before they enter the processes. \code{TRUE} (default):
+every predictor to mean 0 and standard deviation 1. \code{FALSE}: as supplied.
+Or one entry per predictor (named, or in column order): \code{"auto"},
+\code{"identity"}, \code{"0to1"} or a function \code{f(x)} returning \code{list(center =, scale =)},
+e.g. \code{c(temp = "auto", management = "identity")} to keep an ordinal
+predictor on its own scale. The constants are stored on the model
+(\code{model$env_scaling}) and re-applied by \code{\link[=simulateForest]{simulateForest()}}, so
+\code{env} is always passed in natural units. See \link{finn_data}.}
 
-\item{env_autoscale}{(\code{logical(1)})\cr If \code{TRUE}, FINN z-standardizes the
-environmental predictors in \code{env} internally: the per-variable mean and
-standard deviation are learned from the training \code{env} and stored on the
-model, then re-applied automatically at every \code{predict()}/\code{simulate()} call.
-This lets you pass raw (untransformed) \code{env} for both calibration and
-prediction; FINN guarantees an identical transformation at both stages.
-Recommended (and the default) for numerical stability when predictors are on
-different scales. Set \code{FALSE} to use \code{env} exactly as supplied (e.g. if you
-have already standardized it yourself). The learned constants are available
-as \code{model$env_scaling}.}
+\item{nonfinite}{(\code{character(1)})\cr What happens when one of the six loss
+terms is not finite at a scored timestep (an overflowing likelihood, a
+target outside the family's support). \code{"drop_term"} (default) leaves only
+that term out of the timestep's gradient and reported loss; the other
+responses are still backpropagated there, and the occurrences are counted
+per response in \code{model$nonfinite_counts} and summarised in a warning when
+the fit ends. \code{"skip_step"} discards the WHOLE timestep -- none of the six
+terms is backpropagated or reported there -- which is what every version
+before \code{drop_term} existed did; use it to reproduce such a fit. The
+difference only shows once a term overflows: with finite losses the two
+are identical.}
 
-\item{clip_norm}{(\code{numeric(1)|list()})\cr Gradient-norm budget passed to
-\code{torch::nn_utils_clip_grad_norm_()}, applied separately to each of three
-parameter groups (mechanistic per-species rates, env-effect networks,
-loss-distribution nuisance parameters) rather than once globally across all
-parameters. A single number (default \code{2.0}) applies the same budget to
-every group; a named list/vector keyed by \code{"mechanistic"}/\code{"nn"}/\code{"loss"}
-overrides individual groups, e.g. \code{clip_norm = list(loss = 5, nn = 1)}.}
+\item{reanchor}{(\code{logical(1)})\cr Fit by \strong{multiple shooting} instead of single
+shooting. With the default \code{FALSE} the cohort state is initialised once from
+\code{init_cohort} and then runs free over the whole horizon, so simulation error
+compounds across every observation. With \code{TRUE} the simulated state is
+discarded at every timestep for which \code{anchor_cohorts} supplies an observed
+tree list and rebuilt from it, after that timestep's loss has been
+backpropagated -- drift is then bounded by one inter-census segment. This is
+not the same as the gradient truncation controlled by \code{update_step}, which
+cuts the gradient but keeps the state; set \code{update_step} to the segment length
+to let the gradient span the whole segment.}
 
-\item{...}{Additional arguments passed to \code{optimizer}.}
+\item{anchor_cohorts}{(\code{list()})\cr Named list of \link{CohortMat} objects, the
+observed state to restart from. Names are the simulation timesteps to
+re-anchor at (integers as characters, and entries of the model's internal
+\code{year_sequence}, i.e. timesteps that carry an observation). Every anchor must
+have the same number of species, sites and patches as \code{init_cohort}; the
+number of cohorts may differ between anchors and from \code{init_cohort}. The last
+observation year needs no anchor -- nothing is simulated after it -- and an
+anchor may not fall inside another observation's \code{period_length} window,
+because the aggregated rates would then mix pre- and post-anchor state.
+\code{fit()} copies the anchors onto its own device and never modifies them, so one
+list can be reused across fits. Ignored unless \code{reanchor = TRUE}.
+
+\strong{Build the arrays directly} --
+\code{\link[=CohortMat]{CohortMat(dbh = , trees = , species = , dims = , sp = )}} -- rather than via
+\code{CohortMat(obs_df = )}. The \code{obs_df} path runs \code{\link[=obsDF2arrays]{obsDF2arrays()}}, which rounds
+\code{trees} to whole stems and silently renumbers any \code{siteID}/\code{patchID} that is
+not a complete \code{1:n} sequence; on a simulated or partly empty stand that
+corrupts the anchor, and a renumbered site no longer aligns with \code{init_cohort}.}
+
+\item{anchor_mode}{(\code{character(1)})\cr What an anchor does to the simulated state.
+\code{"replace"} (default) overwrites it wholesale. \code{"merge"} keeps the simulated
+cohorts with \code{dbh < anchor_min_dbh} and concatenates them with the full anchor.
+Use \code{"merge"} whenever the inventory has a minimum-dbh threshold (FIA: 12.7 cm):
+an anchor built from it contains no small trees, so \code{"replace"} deletes FINN's
+entire regeneration pool at every census -- on FIA that inflates 200-year
+equilibrium basal area by 41\%. Nothing is double counted, because the
+observation is complete at and above the threshold. Ignored unless
+\code{reanchor = TRUE}.}
+
+\item{anchor_min_dbh}{(\code{numeric(1)})\cr The inventory's minimum-dbh threshold, in
+the units of the \code{dbh} column. Required by \code{anchor_mode = "merge"}, ignored by
+\code{"replace"}.}
+
+\item{teacher_forcing}{(\code{logical(1)})\cr Fit by \strong{direct estimation} instead of
+by simulation, and never run a trajectory at all. The cohort state is reset at
+\strong{every} timestep to the observed stand at the census that STARTS that
+timestep's observation interval -- \code{init_cohort} for the first interval, then
+\code{anchor_cohorts} -- so each year's demographic rates are evaluated at an
+observed state and the simulated state is never carried forward. The interval
+rates are then aggregated over the window and scored exactly as \code{fit()}
+already scores them, so growth, mortality and regeneration keep their usual
+meaning. The three STATE responses (\code{dbh}, \code{ba}, \code{trees}) \strong{leave the loss}:
+predicting them requires a trajectory, and there is none here.
+
+Mutually exclusive with \code{reanchor}, which is a different estimator:
+re-anchoring still free-runs the whole segment between two censuses and scores
+where it lands. \code{update_step} is inert under teacher forcing -- there is no
+multi-year trajectory to truncate -- and the anchor validation refuses any
+\code{update_step} that would change which observations are scored.
+
+\code{anchor_cohorts} must supply an anchor for every observed timestep except the
+last (nothing is conditioned on the final census, because nothing follows it).
+Only \code{fit()} teacher-forces; \code{\link[=simulateForest]{simulateForest()}} always simulates,
+so a teacher-forced model is still validated by single shooting.}
+
+\item{rb_gradient}{(\code{logical(1)})\cr Take the gradient of the drawn death and
+recruitment counts through their expectation instead of through the draw. The
+stand still dies and recruits discretely, but the reparameterised draw and
+the rounding's surrogate no longer carry the sampler's noise into the
+gradient (on a national inventory most of the mortality gradient was draw
+noise without it). Default \code{TRUE} since 0.2.0; set \code{FALSE} to reproduce a
+fit made before that. The setting also decides which death draw the default
+\code{createProcess(mortality_draw = "binomial")} uses: the exact binomial with
+\code{TRUE}, the Gamma draw of earlier versions with \code{FALSE} (see
+\code{\link[=createProcess]{createProcess()}}). It is stored on the model, so later simulations
+draw the same way as the last fit.}
+
+\item{trees_offset}{(\code{numeric(1)})\cr Offset added to the predicted stem count
+before the \code{trees} count likelihood, which is \code{-Inf} (poisson) or arbitrarily
+steep (nbinom) where a species' simulated count is exactly zero and the
+observed one is not. On the scale of the predicted count, so per patch. The
+default \code{0.01} keeps that cell's gradient comparable with every other term;
+the historical \code{1e-5} (poisson) and \code{0.001} (nbinom) left it at \code{y/offset},
+four orders above the rest. \code{NULL} restores those two historical constants
+and so reproduces a fit made before 0.2.0.}
+
+\item{holdout}{\code{NULL} (default), or a list with holdout \code{data}, \code{env} and
+\code{init_cohort} (and optionally \code{disturbance} and \code{tree_data}), as the
+\code{holdout} of \code{\link[=evaluate]{evaluate()}}: after the fit, \code{\link[=evaluate]{evaluate()}}
+simulates the training data and the holdout and stores the comparison on
+the model (\code{model$evaluation}, an object of class \code{finn_evaluation} with a
+\code{print()} and a \code{plot()} method), which \code{\link[=summary.finn_class]{summary.finn_class()}} prints.
+The same as calling \code{evaluate(model, holdout = )} after the fit, except
+that \code{fit()} returns the model; if that evaluation fails, the fit is kept
+and a warning says why.}
+
+\item{...}{Arguments of earlier versions, still accepted with a warning:
+\code{weights} (now \code{loss_weights}), \code{recruits} (now \code{loss_recruit}), and
+\code{optimizer}, \code{lr_scheduler}, \code{lr_scheduler_params}, \code{clip_norm} (now
+members of \code{control}, see \code{\link[=finnControl]{finnControl()}}). Any other named argument is passed
+on to the optimizer, as before; \code{\link[=finnControl]{finnControl()}} is the place for it now.}
+
+\item{loss}{Deprecated name of \code{loss_family}, still accepted with a warning.}
 }
 \value{
 The fitted \code{model}, invisibly. \code{fit()} trains the model in place, so
 the returned object is the one passed in, now carrying the training results
-(e.g. \verb{$history}, \verb{$loss_weights}, \verb{$loss_baseline}).
+(e.g. \verb{$history}, \verb{$loss_weights}, \verb{$loss_baseline}, \verb{$param_history}),
+the patch count of the fit (\verb{$patches}) and, with \code{holdout}, the
+evaluation (\verb{$evaluation}).
 }
 \description{
-Fit (calibrate) a FINN model end-to-end by gradient-descent optimization. All
-mechanistic process parameters, environmental-response coefficients and, if
-present, the weights of any hybrid (DNN-based) processes are estimated jointly
-in a single optimization, rather than calibrating each process in isolation.
+Estimates the parameters of a model built with \code{\link[=finn]{finn()}} from forest
+inventory data. The model simulates every site from its initial trees
+through the years of \code{env}, the simulation is compared with the observed
+stand variables and demographic rates in \code{data}, and the parameters of all
+processes -- the species parameters of the mechanistic equations (for a
+process built with \code{\link[=createProcess]{createProcess(optimizeSpecies = TRUE)}}), their
+responses to the environment, and the weights of any neural-network process
+-- are adjusted together, in one joint optimization, until the simulation
+matches the observations as well as it can. The processes are never
+calibrated one at a time: this joint calibration is what makes the estimated
+processes consistent with each other.
+
+The defaults are robust in most cases. A first call needs \code{data}, \code{env},
+\code{init_cohort}, \code{patch_size} and \code{epochs}; everything else can stay as it
+is. \link{finn_data} explains the input tables, \link{finn_loss} how the simulation is
+compared with the observations.
 }
 \details{
-Calibration relies on the fact that FINN is implemented in \code{torch} for R and is
-therefore fully differentiable: at each simulated time step the predicted stand
-variables and demographic rates are compared to the observed data through a
-joint loss function, and gradients of this loss with respect to every model
-parameter are obtained via automatic differentiation (backpropagation) and used
-to update the parameters with a \code{torch} optimizer (Adam, \link[torch:optim_ignite_adam]{torch::optim_ignite_adam},
-by default).
+\strong{What happens in a fit.} Every epoch, \code{fit()} takes the sites in batches
+of \code{batchsize}, simulates each batch over the years of \code{env} starting from
+\code{init_cohort}, and at every year that has observations compares the
+simulated mean dbh, basal area, number of trees, growth, mortality and
+recruitment with the observed ones, response by response, through the
+likelihoods in \code{loss_family}. The six comparisons are added up into one
+number, the loss, and every parameter is moved a small step (\code{lr}) in the
+direction that lowers it. FINN is written in \code{torch}, so these directions
+(gradients) come from automatic differentiation; no knowledge of \code{torch} is
+needed. After \code{epochs} passes over the data the model holds the estimated
+parameters; \code{fit()} changes the model in place and also returns it. The
+per-response losses of every epoch are in \code{model$history}.
 
-The joint loss is the sum of per-variable losses (akin to negative
-log-likelihoods), one for each of \code{dbh}, \code{ba} (basal area), \code{trees} (number of
-trees), \code{growth}, \code{mortality} and \code{regeneration}. Following Pichler & Käber
-(2026), reasonable choices are mean squared error (\code{"mse"}, equivalent to a
-Gaussian likelihood) for \code{dbh} and \code{ba}, Poisson likelihood for \code{trees},
-negative binomial (\code{"nbinom"}) for \code{regeneration}, and \code{"mse"} for \code{growth} as
-a continuous rate. \code{mortality} is an observed \emph{proportion} of trees that died
-and the model predicts it through a sigmoid, so it defaults to \code{"binomial"} —
-a Bernoulli/binomial likelihood (binary cross-entropy, which admits fractional
-targets). This respects the [0, 1] support and the mean-variance link of a
-proportion, both of which \code{"mse"} ignores (the model also supports
-\code{"gaussian"} and \code{"poisson"} as alternatives via the \code{loss} argument; see
-Appendix B of the paper for details). Each loss can be weighted individually via \code{weights}, and
-missing values in the observed data are masked out of the corresponding loss
-term. The model is trained for \code{epochs} iterations over the (optionally
-batched and shuffled) data using \code{optimizer} with learning rate \code{lr}.
+\strong{Rates over an observation interval.} An inventory interval of
+\code{period_length} years is that many simulated years. The simulated yearly
+rates of those years are compounded into one rate per year before they meet
+the observation, with the same functional \code{\link[=makeObsData]{makeObsData()}} uses for the
+observed rate: growth as the geometric mean of \code{1 + g} minus one, mortality
+as one minus the geometric mean of the yearly survival \code{1 - m}; the recruits
+are summed and the stand variables are taken at the census year. A year in
+which a species has no trees in the simulation counts as growth 0 and
+survival 1, and the rate is spread over the full \code{period_length}, because
+the observed rate is derived from the counts over the whole interval. With
+\code{\link[=finn]{finn(growth_rate = "period")}} growth is the compounded increment over the
+interval instead.
 
-Backpropagating gradients through a long simulated time series is prone to
-vanishing gradients and is computationally expensive. FINN therefore uses
-truncated backpropagation through time: the computational graph is detached
-every \code{update_step} simulated years, gradients are accumulated and the
-parameters are updated, before the simulation continues. Smaller \code{update_step}
-values are faster and avoid vanishing gradients but provide a more short-sighted
-learning signal; larger values let the loss integrate over a longer trajectory
-at increased computational cost. \code{start_time} allows discarding an initial
-burn-in period of the simulation from the loss, and \code{checkpoints}/\code{folder}
-allow periodically saving the model state during training.
+\strong{Reading the progress.} With the default \code{loss_weights = "auto"} every
+response's loss is reported as a fraction of the loss a constant prediction
+(the mean of the observations) would get: \code{1} means no better than the
+mean, below \code{1} better. \code{model$history} holds these fractions, one vector
+per epoch in the order \code{dbh}, \code{ba}, \code{trees}, \code{growth}, \code{mortality},
+\code{regeneration} (a seventh, unused entry is 0); the plot drawn with
+\code{plot_progress = TRUE} shows each of them relative to its value in the first
+epoch. A fit has converged when
+the parameters stop moving (\code{model$param_history}), not merely when the
+losses look flat; see the vignette \emph{Fitting FINN to FIA data}.
 
-\code{growth} is compared as a \strong{relative} rate (\code{dbh/dbh_before - 1}), which is
-the model's native parameter (\code{dbh_new = dbh * (1 + g)}). Training against the
-absolute diameter increment (\code{dbh * g}) instead was tested over three seeds and
-was worse on every one — even when scored on the absolute scale — and about
-four times more seed-variable, because it couples the growth parameter to
-whichever trees happen to be present.
+\strong{Long simulated series.} Taking the gradient through a long simulation is
+slow and the signal fades. \code{fit()} therefore cuts the gradient every
+\code{update_step} years; the gradients of the cuts are added up and the
+parameters are updated once per batch of sites. The simulated
+state itself runs on uncut. The default of one year is the fastest and the
+most short-sighted; larger values let a loss see further back at a higher
+cost.
+
+\strong{Advanced estimators.} \code{reanchor} restarts the simulated stand from the
+observed trees at every census (multiple shooting), \code{teacher_forcing}
+evaluates the rates on the observed stands and never simulates a
+trajectory, and \code{loss_resolution}/\code{loss_aggregation = "tree"} score single
+trees. They are for specific questions; the default single-shooting fit is
+what the vignettes use.
+}
+\section{What makes a fit faster, and what does not}{
+
+A fit is bound by the number of small tensor operations a simulated year
+issues, not by the arithmetic in them. So a GPU does not always pay (measure
+one configuration before committing a long fit to it), more threads rarely
+help (\code{threads = 1} is usually fastest and the considerate setting on a shared
+machine), and several fits run side by side use a machine better than one fit
+given all of it. What does shorten a fit is fewer epochs: watch
+\code{model$param_history} and stop when the parameters settle instead of fixing a
+large \code{epochs} in advance.
+}
+
+\section{Bounds on simulated mortality}{
+
+Before the death draw, the simulation clamps the per-cohort mortality
+probability of every step to the interval
+\code{\link[=createProcess]{createProcess(mortality_floor = 0.001, mortality_ceiling = 0.999)}} of the
+mortality process, so at least 0.1 \% and at most 99.9 \% of a cohort is at
+risk per simulated step however extreme the fitted rate. The bound is per
+\emph{step}, not per year: on five-year steps the floor is 0.02 \%/yr, on decadal
+ones 0.01 \%/yr. Until 0.2.0 the interval was hard-coded to \verb{[0.01, 0.99]},
+which made simulated low-mortality stands lose stems the observations did
+not. The per-tree mortality loss is not affected by either bound; it clamps
+at \code{1e-6}. See \code{\link[=createProcess]{createProcess()}}.
+}
+
+\section{The arguments that shape the loss, and how they combine}{
+
+
+Ten arguments change what \code{fit()} optimises. They are not alternatives to one
+another: each sits on its own axis, and a fit picks one value on every axis.
+\link{finn_loss} carries the detail; this is the map.\tabular{llll}{
+   axis \tab argument \tab what it decides \tab default \cr
+   which responses are scored \tab \verb{loss_family = c(<response> = "none")} \tab leaves that response out of the loss entirely \tab all six scored \cr
+   which likelihood \tab \code{loss_family} \tab the distribution each response is compared with \tab \code{mse}, \code{mse}, \code{poisson}, \code{mse}, \code{binomial}, \code{nbinom} \cr
+   how the simulation is summarised \tab \code{loss_aggregation} \tab what the cohorts are reduced to before they meet an observation: \code{"mean"}, \code{"sum"}, \code{"size_classes"}, \code{"quantiles"}, \code{"tree"} \tab mean for \code{dbh}, \code{growth}, \code{mortality}; sum for \code{ba}, \code{trees}, \code{regeneration} \cr
+   at what resolution growth and mortality are scored \tab \code{loss_resolution} \tab \code{"site"}: per site, year and species. \code{"tree"}: per simulated cohort that started as an observed tree \tab \code{"site"} \cr
+   how the six terms are combined \tab \code{loss_weights}, \code{weight_scale} \tab \code{"auto"} divides each term by its intercept-only baseline; a numeric vector then multiplies those balanced terms, or the raw ones under \code{weight_scale = "raw"} \tab \code{"auto"}, \code{"auto"} \cr
+   where the recruits come from \tab \code{loss_recruit} \tab \code{"observed"} feeds the observed recruitment into the simulation, freezes the regeneration process and drops its loss term \tab \code{"simulated"} \cr
+   how the state is propagated \tab \code{reanchor} + \code{anchor_cohorts}, \code{anchor_mode}, \code{anchor_min_dbh}; \code{teacher_forcing} \tab the estimator -- see the table below \tab single shooting \cr
+   how far the gradient reaches \tab \code{update_step} \tab truncated backpropagation through time: the gradient is cut every \code{update_step} years, the state is not \tab \code{1} \cr
+}
+
+
+\strong{The three estimators} differ in how much of the trajectory each gradient
+sees, and therefore in what the fit is asked to get right:\tabular{llll}{
+    \tab state over the horizon \tab scored responses \tab needs \cr
+   single shooting (default) \tab initialised once, free-running to the end; error compounds across every census \tab all six \tab \code{init_cohort} \cr
+   multiple shooting (\code{reanchor = TRUE}) \tab free-running within a census interval, rebuilt from the observed trees at each anchor after that step's loss \tab all six \tab \code{anchor_cohorts} per observed timestep \cr
+   direct estimation (\code{teacher_forcing = TRUE}) \tab never carried forward: reset to the observed stand at every timestep \tab \code{growth}, \code{mortality}, \code{regeneration} only -- \code{dbh}, \code{ba} and \code{trees} leave the loss, because predicting them needs a trajectory \tab \code{anchor_cohorts} for every observed timestep but the last \cr
+}
+
+
+\code{update_step} is a different axis from all three: it cuts the gradient but
+keeps the state, so under single shooting the stand still compounds while the
+parameters only see \code{update_step} years at a time. It is inert under teacher
+forcing, where there is no multi-year trajectory to truncate.
+
+\strong{What cannot be combined:}
+\itemize{
+\item \code{reanchor} and \code{teacher_forcing} -- different estimators, not settings of one.
+\item \code{loss_aggregation = "tree"} and \code{loss_resolution = "tree"} -- the two per-tree
+routes score different objects (the observed tree at its measured diameter
+against the simulated cohort it became) and cannot run in one fit;
+\link{finn_loss} compares them side by side.
+}
+
+\strong{What a value silently implies:} \code{loss_recruit = "observed"} removes the
+regeneration term, so a fit under it cannot be compared with one under
+\code{"simulated"} by its total loss; \code{teacher_forcing = TRUE} removes three more;
+and \code{loss_weights = "auto"} rescales whatever is left, so the total loss is
+only comparable between fits that score the same set of responses.
+}
+
+\examples{
+\dontshow{if (torch::torch_is_installed()) withAutoprint(\{ # examplesIf}
+library(data.table)
+# three Oregon FIA sites over two epochs; a real calibration runs hundreds
+sites <- 1:3
+Nsp   <- max(fia_obs_dt$species)
+init  <- makeInitCohorts(fia_init_trees[siteID \%in\% sites], Nspecies = Nsp)
+FINN.seed(1)
+m <- finn(N_species = Nsp, recruits_dbh = 12.9,
+          growth_process       = createProcess(~ temp + prec, growth),
+          mortality_process    = createProcess(~ temp + prec, mortality),
+          regeneration_process = createProcess(~ temp + prec, regeneration_capped))
+fit(m, data = fia_obs_dt[siteID \%in\% sites], env = fia_env_dt[siteID \%in\% sites],
+    init_cohort = init, epochs = 2L, patches = 4, patch_size = 0.06,
+    plot_progress = FALSE)
+
+# the per-response losses over the epochs, and the baselines they were
+# scaled by to make `loss_weights = "auto"` comparable across responses
+tail(m$history, 2)
+m$loss_baseline
+
+# give growth twice the weight of every other response, and lower the
+# learning rate every 50 epochs
+fit(m, data = fia_obs_dt[siteID \%in\% sites], env = fia_env_dt[siteID \%in\% sites],
+    init_cohort = init, epochs = 2L, patches = 4, patch_size = 0.06,
+    loss_weights = c(1, 1, 1, 2, 1, 1),
+    control = finnControl(lr_scheduler = "step",
+                          lr_scheduler_params = list(step_size = 50, gamma = 0.5)),
+    plot_progress = FALSE)
+\dontshow{\}) # examplesIf}
+}
+\seealso{
+\link{finn_data} for the input tables, \link{finn_loss} for how the
+simulation is compared with the observations, \code{\link[=finnControl]{finnControl()}} for the
+optimizer settings, \link{recruitment} for the recruitment options
+(\code{loss_recruit}, the regeneration likelihood), \code{\link[=simulateForest]{simulateForest()}}
+to simulate with the fitted model, \code{\link[=evaluate]{evaluate()}},
+\code{\link[=summary.finn_class]{summary.finn_class()}} and \code{\link[=plot.finn_class]{plot.finn_class()}} to judge the
+fit
 }

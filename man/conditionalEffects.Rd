@@ -24,7 +24,10 @@ conditionalEffects(
 \item{sim_seed}{(\code{integer(1)})\cr seed for the state-harvesting simulation (see \code{\link[=ALE]{ALE()}}).}
 }
 \value{
-an object of class \code{FINNconditionalEffects} (also cached on \code{model$conditional_effects}).
+an object of class \code{FINNconditionalEffects} (also cached on \code{model$conditional_effects}):
+a list with one element per process (\code{growth}, \code{mortality}, \code{regeneration}), each a list with
+one element per species holding the inputs the process was evaluated at (\code{X}), the local
+derivatives with respect to them (\code{grads}) and the predicted rate (\code{pred}).
 }
 \description{
 Computes (and caches on the model) the conditional effects — the local
@@ -32,4 +35,35 @@ derivatives of each demographic process (growth, mortality, regeneration)
 with respect to its inputs, per process and per species. This is the shared
 primitive behind \code{\link[=ALE]{ALE()}}, \code{\link[=averageConditionalEffects]{averageConditionalEffects()}} and the analytical
 variable importance in \code{\link[=summary.finn_class]{summary.finn_class()}}.
+}
+\examples{
+\dontshow{if (torch::torch_is_installed()) withAutoprint(\{ # examplesIf}
+library(data.table)
+# a small model fitted on three Oregon FIA sites (?fia_obs_dt, ?fit); the NN
+# variant is the same call with `hidden = c(10, 10)` on the process
+sites <- 1:3
+Nsp   <- max(fia_obs_dt$species)
+init  <- makeInitCohorts(fia_init_trees[siteID \%in\% sites], Nspecies = Nsp)
+FINN.seed(1)
+m <- finn(
+  N_species            = Nsp, recruits_dbh = 12.9,
+  growth_process       = createProcess(~ temp + prec, FINN::growth,
+                                       optimizeSpecies = TRUE, optimizeEnv = TRUE),
+  mortality_process    = createProcess(~ temp + prec, FINN::mortality,
+                                       optimizeSpecies = TRUE, optimizeEnv = TRUE),
+  regeneration_process = createProcess(~ temp + prec, FINN::regeneration,
+                                       optimizeSpecies = TRUE, optimizeEnv = TRUE))
+fit(m, data = fia_obs_dt[siteID \%in\% sites], env = fia_env_dt[siteID \%in\% sites],
+    init_cohort = init, epochs = 2L, patches = 4, patch_size = 0.06, plot_progress = FALSE)
+
+# the local slope of each process with respect to each of its inputs, at the
+# states the fitted model passes through: a list per process and species
+ce <- conditionalEffects(m)
+names(ce)
+# species 1, growth: the inputs, the slopes and the predicted rate
+str(ce$growth[[1]], max.level = 1)
+\dontshow{\}) # examplesIf}
+}
+\seealso{
+\code{\link[=averageConditionalEffects]{averageConditionalEffects()}} for one number per driver, \code{\link[=ALE]{ALE()}} for the curves
 }
